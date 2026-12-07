@@ -1,0 +1,449 @@
+#!/usr/bin/env python3
+"""
+git ai-commit — staged değişiklikleri yerel Ollama modeline okutup
+Conventional Commits formatında commit mesajı üretir.
+
+Kurulum (macOS):
+  1) Ollama.app açık olsun (ya da: ollama serve)
+  2) RAM'ine göre bir model indir:
+       16 GB  →  ollama pull gemma4:12b
+       24 GB  →  ollama pull gemma4:26b
+       32 GB+ →  ollama pull qwen3.6:35b-a3b      (önerilen)
+  3) mkdir -p ~/bin && cp git-ai-commit ~/bin/ && chmod +x ~/bin/git-ai-commit
+     (~/bin PATH'te değilse ~/.zshrc'ye:  export PATH="$HOME/bin:$PATH")
+
+Kullanım:
+  git add ...
+  git ai-commit                 # üret, göster, onayla → commit
+  git ai-commit -n              # sadece mesajı yazdır
+  git ai-commit -c              # panoya kopyala (IntelliJ'e yapıştırmak için)
+  git ai-commit --think         # model önce düşünsün (daha iyi, daha yavaş)
+  git ai-commit --hint "401 dönen token yenileme bug'ı"
+  git ai-commit --lang tr       # açıklamayı Türkçe yaz
+  git ai-commit --models        # kurulu modelleri ve seçileni göster
+
+Model seçimi (öncelik sırasıyla):
+  -m/--model  >  AI_COMMIT_MODEL  >  git config ai-commit.model  >  RAM'e göre otomatik
+  Kalıcı ayar:  git config --global ai-commit.model qwen3.6:35b-a3b
+"""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import textwrap
+import urllib.error
+import urllib.request
+from collections import Counter
+
+# --- Kurallar: scripts/check-commit-msg.sh ile birebir aynı -------------------
+TYPE_LIST = ["feat", "fix", "perf", "refactor", "docs", "test", "build", "ci",
+             "chore", "style", "revert"]
+TYPES = "|".join(TYPE_LIST)
+HEADER_RE = re.compile(rf"^({TYPES})(\([a-z0-9-]+\))?!?: [^A-Z].*[^.]$")
+MAX_HEADER, MIN_HEADER, MAX_BODY_LINE = 72, 12, 100
+REPO_CHECKER = "scripts/check-commit-msg.sh"
+
+# Diff'e içeriği girmeyecek (ama --stat'ta görünen) gürültülü dosyalar
+EXCLUDES = [
+    "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "*.lock", "go.sum",
+    "*.min.js", "*.min.css", "*.map", "*.svg", "*.png", "*.jpg", "*.jpeg",
+    "*.gif", "*.ico", "*.pdf", "*.jar", "*.snap",
+]
+MAX_DIFF_CHARS = 28000       # toplam diff bütçesi
+MAX_FILE_CHARS = 5000        # tek dosyanın alabileceği en fazla pay
+NUM_CTX = 16384
+
+# RAM'e göre önerilen modeller (en iyiden aşağı). İlk kurulu olan seçilir.
+PREFERRED = [
+    (32, "qwen3.6:35b-a3b"),
+    (32, "qwen3.6:27b"),
+    (24, "gemma4:26b"),
+    (24, "qwen3.5:27b"),
+    (16, "gemma4:12b"),
+    (16, "qwen3.5:9b"),
+    (8,  "qwen3.5:4b"),
+    (0,  "qwen2.5-coder:7b"),
+]
+
+OLLAMA_HOST = os.environ.get("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
+if not OLLAMA_HOST.startswith("http"):
+    OLLAMA_HOST = "http://" + OLLAMA_HOST
+
+
+def die(msg, code=1):
+    print(f"✖ {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def info(msg):
+    print(msg, file=sys.stderr)
+
+
+def git(*args, check=True):
+    r = subprocess.run(["git", *args], capture_output=True, text=True)
+    if check and r.returncode != 0:
+        die(f"git {' '.join(args)}: {r.stderr.strip()}")
+    return r.stdout
+
+
+# --- Ollama ---------------------------------------------------------------------
+def http(path, payload=None, timeout=600):
+    req = urllib.request.Request(
+        f"{OLLAMA_HOST}{path}",
+        data=json.dumps(payload).encode() if payload is not None else None,
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        return {"__error__": e.code, "__body__": e.read().decode(errors="ignore")}
+    except urllib.error.URLError:
+        die(f"Ollama'ya ulaşılamadı ({OLLAMA_HOST}). Ollama.app açık mı / 'ollama serve' çalışıyor mu?")
+
+
+def installed_models():
+    data = http("/api/tags", timeout=10)
+    return [m["name"] for m in data.get("models", [])]
+
+
+def ram_gb():
+    try:
+        return int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True,
+                                  text=True).stdout.strip()) // (1024 ** 3)
+    except Exception:
+        return 16
+
+
+def norm(name):
+    return name if ":" in name else name + ":latest"
+
+
+def pick_model(cli_model):
+    explicit = (cli_model or os.environ.get("AI_COMMIT_MODEL")
+                or git("config", "--get", "ai-commit.model", check=False).strip())
+    have = installed_models()
+    have_n = {norm(m) for m in have}
+    if explicit:
+        if norm(explicit) not in have_n:
+            die(f"'{explicit}' kurulu değil. İndir:  ollama pull {explicit}")
+        return explicit
+
+    ram = ram_gb()
+    fits = [m for need, m in PREFERRED if need <= ram]
+    for m in fits:
+        if norm(m) in have_n:
+            if m != fits[0]:
+                info(f"ℹ Bu Mac ({ram} GB) için daha iyi bir model var: ollama pull {fits[0]}")
+            return m
+    die(f"Uygun model kurulu değil. Bu Mac ({ram} GB) için önerilen:  ollama pull {fits[0]}")
+
+
+def chat(model, messages, schema, think):
+    payload = {
+        "model": model,
+        "messages": messages,
+        "stream": False,
+        "format": schema,
+        "think": think,
+        "keep_alive": "15m",
+        "options": {"temperature": 0.2, "num_ctx": NUM_CTX},
+    }
+    data = http("/api/chat", payload)
+    if "__error__" in data and "think" in data["__body__"].lower():
+        payload.pop("think")                      # düşünme desteklemeyen modeller
+        data = http("/api/chat", payload)
+    if "__error__" in data:
+        die(f"Ollama hatası ({data['__error__']}): {data['__body__']}")
+    return data.get("message", {}).get("content", "")
+
+
+# --- Doğrulama -----------------------------------------------------------------
+def validate(msg):
+    lines = [l for l in msg.split("\n") if not l.startswith("#")]
+    header = lines[0] if lines else ""
+    errs = []
+    if not HEADER_RE.match(header):
+        errs.append("header must match '<type>(<scope>): <description>', description starts "
+                    "lowercase and does not end with a period")
+    if len(header) > MAX_HEADER:
+        errs.append(f"header is {len(header)} chars, max {MAX_HEADER}: shorten the description")
+    if len(header) < MIN_HEADER:
+        errs.append("header is too short, be more specific")
+    if len(lines) > 1 and lines[1] != "":
+        errs.append("blank line required between header and body")
+    for i, l in enumerate(lines[2:], start=3):
+        if len(l) > MAX_BODY_LINE:
+            errs.append(f"body line {i} exceeds {MAX_BODY_LINE} chars")
+            break
+    return errs
+
+
+def run_repo_checker(msg):
+    root = git("rev-parse", "--show-toplevel").strip()
+    path = os.path.join(root, REPO_CHECKER)
+    if not os.path.isfile(path):
+        return []
+    with tempfile.NamedTemporaryFile("w", delete=False, suffix=".txt") as f:
+        f.write(msg + "\n")
+        tmp = f.name
+    try:
+        r = subprocess.run(["sh", path, tmp], capture_output=True, text=True)
+        return [] if r.returncode == 0 else [r.stderr.strip() or "check-commit-msg.sh failed"]
+    finally:
+        os.unlink(tmp)
+
+
+# --- Mesajı JSON'dan deterministik olarak kur ------------------------------------
+SCHEMA = {
+    "type": "object",
+    "properties": {
+        "summary_of_change": {"type": "string"},
+        "type": {"type": "string", "enum": TYPE_LIST},
+        "scope": {"type": "string"},
+        "breaking": {"type": "boolean"},
+        "description": {"type": "string"},
+        "body": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["summary_of_change", "type", "scope", "breaking", "description", "body"],
+}
+
+
+def assemble(raw):
+    raw = re.sub(r"<think>.*?</think>", "", raw, flags=re.S).strip()
+    m = re.search(r"\{.*\}", raw, flags=re.S)
+    try:
+        d = json.loads(m.group(0) if m else raw)
+    except Exception:
+        return None
+    typ = d.get("type") if d.get("type") in TYPE_LIST else "chore"
+    scope = re.sub(r"[^a-z0-9-]+", "-", str(d.get("scope") or "").lower()).strip("-")
+    desc = str(d.get("description") or "").strip()
+    desc = re.sub(rf"^({TYPES})(\([^)]*\))?!?:\s*", "", desc)   # model başlığı tekrarladıysa
+    desc = desc.split("\n")[0].strip().rstrip(".").strip()
+    if desc and desc[0].isupper() and not (len(desc) > 1 and desc[1].isupper()):
+        desc = desc[0].lower() + desc[1:]
+    header = f"{typ}{f'({scope})' if scope else ''}{'!' if d.get('breaking') else ''}: {desc}"
+
+    body = []
+    for item in d.get("body") or []:
+        item = re.sub(r"^\s*[-*•]\s*", "", str(item)).strip()
+        if not item:
+            continue
+        body.extend(textwrap.wrap("- " + item, width=MAX_BODY_LINE, subsequent_indent="  "))
+    return header + ("\n\n" + "\n".join(body) if body else "")
+
+
+# --- Bağlam ------------------------------------------------------------------------
+def repo_history(n_examples=8):
+    out = git("log", "--no-merges", "-n", "200", "--format=%B%x1e", check=False)
+    msgs = [m.strip() for m in out.split("\x1e") if m.strip()]
+    examples, scopes = [], Counter()
+    for m in msgs:
+        if validate(m):
+            continue
+        sm = re.match(rf"^(?:{TYPES})\(([a-z0-9-]+)\)", m)
+        if sm:
+            scopes[sm.group(1)] += 1
+        if len(examples) < n_examples:
+            examples.append(m)
+    return examples, [s for s, _ in scopes.most_common(25)]
+
+
+def staged_context():
+    names = [l for l in git("diff", "--staged", "--name-status").splitlines() if l.strip()]
+    if not names:
+        die("Staged değişiklik yok. Önce 'git add' ile değişiklikleri ekle.")
+    stat = git("diff", "--staged", "--stat=120")
+    files = [l.split("\t")[-1] for l in names]
+
+    # Her dosyaya ayrı pay ver ki büyük bir dosya diğerlerini boğmasın
+    excl = re.compile("|".join(
+        re.escape(p).replace(r"\*", ".*") + "$" for p in EXCLUDES))
+    budget = MAX_DIFF_CHARS
+    per_file = max(1500, min(MAX_FILE_CHARS, budget // max(1, len(files))))
+    chunks, skipped = [], []
+    for f in files:
+        if excl.search(f):
+            skipped.append(f)
+            continue
+        d = git("diff", "--staged", "--no-color", "-U3", "--function-context", "--", f,
+                check=False)
+        if len(d) > per_file * 2:          # function-context çok büyüdüyse sade diff'e dön
+            d = git("diff", "--staged", "--no-color", "-U2", "--", f, check=False)
+        if len(d) > per_file:
+            d = d[:per_file] + f"\n... ({len(d) - per_file} chars truncated)\n"
+        if budget - len(d) < 0:
+            skipped.append(f)
+            continue
+        budget -= len(d)
+        chunks.append(d)
+    return "\n".join(names), stat, "".join(chunks), skipped
+
+
+SYSTEM = """You are a senior engineer writing the git commit message for a colleague's staged changes.
+Read the diff carefully and understand WHAT changed in behaviour and WHY it was likely done.
+
+Return JSON with these fields:
+- summary_of_change: 1-3 sentences, your own analysis of the change (not shown in the commit; think here first)
+- type: the ONE type that best fits the main purpose
+    feat = new user-visible capability / endpoint / option
+    fix = corrects wrong behaviour (a bug)
+    perf = faster / less memory, same behaviour
+    refactor = restructures code, no behaviour change
+    docs = documentation or comments only
+    test = adds or changes tests only
+    build = build tool, dependencies, packaging (pom.xml, build.gradle, package.json deps, Dockerfile)
+    ci = CI pipeline config (.gitlab-ci.yml, GitHub Actions)
+    chore = other maintenance (configs, scripts, housekeeping)
+    style = formatting / whitespace only
+    revert = reverts an earlier commit
+- scope: the module/area affected, lowercase, letters/digits/hyphens only (e.g. auth, user-service, api).
+  Prefer a scope already used in this repository. Use "" if the change spans unrelated areas.
+- breaking: true only if callers/users must change something (removed/renamed API, changed contract)
+- description: imperative mood, starts lowercase, no trailing period, at most {max_desc} characters.
+  Be SPECIFIC: name the concrete thing (class, endpoint, setting, behaviour).
+  Bad: "update files", "fix bug", "change user service", "improve code"
+  Good: "add refresh token rotation", "return 404 when order is missing", "cache tariff lookups per request"
+- body: list of 0-4 short bullet strings explaining WHY or important details a reviewer needs.
+  Empty list for small, self-explanatory changes. Never list file names. No bullet characters.
+
+{lang}"""
+
+
+def build_messages(ctx, examples, scopes, branch, hint, lang, max_desc):
+    names, stat, diff, skipped = ctx
+    lang_line = ("Write description and body in Turkish (type and scope stay English)."
+                 if lang == "tr" else "Write description and body in English.")
+    sys_msg = SYSTEM.format(max_desc=max_desc, lang=lang_line)
+
+    parts = []
+    if examples:
+        parts.append("Recent commit messages in this repository (match their tone and detail):\n"
+                     + "\n---\n".join(examples))
+    if scopes:
+        parts.append("Scopes used in this repository: " + ", ".join(scopes))
+    if branch and branch not in ("HEAD", "main", "master", "develop"):
+        parts.append(f"Branch: {branch}")
+    if hint:
+        parts.append(f"Author's note about this change (trust it): {hint}")
+    parts.append(f"Changed files (status, path):\n{names}\n\n{stat.strip()}")
+    if skipped:
+        parts.append("Not shown (generated/large): " + ", ".join(skipped))
+    parts.append(f"Staged diff:\n{diff}")
+    return [{"role": "system", "content": sys_msg},
+            {"role": "user", "content": "\n\n".join(parts)}]
+
+
+def generate(model, lang, hint, think, attempts=3):
+    ctx = staged_context()
+    examples, scopes = repo_history()
+    branch = git("rev-parse", "--abbrev-ref", "HEAD", check=False).strip()
+    max_desc = MAX_HEADER - 20
+    messages = build_messages(ctx, examples, scopes, branch, hint, lang, max_desc)
+
+    msg, errs = "", []
+    for i in range(attempts):
+        info(f"… {model}" + (" düşünüyor" if think else " yazıyor")
+             + (f" (deneme {i + 1})" if i else ""))
+        raw = chat(model, messages, SCHEMA, think)
+        msg = assemble(raw)
+        if msg is None:
+            errs = ["response was not valid JSON"]
+        else:
+            errs = validate(msg) or run_repo_checker(msg)
+        if not errs:
+            return msg, []
+        messages += [
+            {"role": "assistant", "content": raw},
+            {"role": "user", "content": "The resulting commit message breaks these rules:\n- "
+             + "\n- ".join(errs) + "\nReturn corrected JSON."},
+        ]
+    return msg or "", errs
+
+
+def edit_in_editor(msg):
+    editor = git("var", "GIT_EDITOR", check=False).strip() or os.environ.get("EDITOR", "vi")
+    with tempfile.NamedTemporaryFile("w", delete=False, suffix=".COMMIT_EDITMSG") as f:
+        f.write(msg + "\n")
+        tmp = f.name
+    subprocess.run(f'{editor} "{tmp}"', shell=True)
+    with open(tmp) as f:
+        edited = "\n".join(l for l in f.read().split("\n") if not l.startswith("#")).strip()
+    os.unlink(tmp)
+    return edited
+
+
+def main():
+    p = argparse.ArgumentParser(prog="git ai-commit",
+                                description="Yerel Ollama modeliyle commit mesajı üretir.")
+    p.add_argument("-m", "--model")
+    p.add_argument("--lang", choices=["en", "tr"],
+                   default=os.environ.get("AI_COMMIT_LANG")
+                   or git("config", "--get", "ai-commit.lang", check=False).strip() or "en")
+    p.add_argument("--hint", help="modele değişiklik hakkında ek bilgi")
+    p.add_argument("--think", action="store_true", help="model önce düşünsün (yavaş, daha isabetli)")
+    p.add_argument("-n", "--dry-run", action="store_true", help="sadece mesajı yazdır")
+    p.add_argument("-c", "--copy", action="store_true", help="mesajı panoya kopyala, commit atma")
+    p.add_argument("-y", "--yes", action="store_true", help="sormadan commit at")
+    p.add_argument("--models", action="store_true", help="kurulu modelleri ve seçimi göster")
+    a = p.parse_args()
+
+    if a.models:
+        ram = ram_gb()
+        info(f"RAM: {ram} GB\nKurulu: " + (", ".join(installed_models()) or "-"))
+        info("Önerilen: " + next(m for need, m in PREFERRED if need <= ram))
+        info("Seçilen: " + pick_model(a.model))
+        return
+
+    if git("rev-parse", "--is-inside-work-tree", check=False).strip() != "true":
+        die("Bir git reposunun içinde değilsin.")
+    model = pick_model(a.model)
+
+    while True:
+        msg, errs = generate(model, a.lang, a.hint, a.think)
+        print("\n" + msg + "\n")
+        if errs:
+            info("⚠ Mesaj hâlâ kurallara uymuyor:\n  - " + "\n  - ".join(errs))
+
+        if a.dry_run:
+            return
+        if a.copy:
+            subprocess.run(["pbcopy"], input=msg, text=True)
+            info("✔ Panoya kopyalandı.")
+            return
+        if a.yes and not errs:
+            choice = "y"
+        else:
+            choice = input("[y] commit  [e] düzenle  [r] yeniden  [t] düşünerek yeniden  "
+                           "[h] ipucu ver  [q] iptal: ").strip().lower()
+
+        if choice == "r":
+            continue
+        if choice == "t":
+            a.think = True
+            continue
+        if choice == "h":
+            a.hint = input("İpucu: ").strip() or a.hint
+            continue
+        if choice == "e":
+            msg = edit_in_editor(msg)
+            if not msg:
+                die("Boş mesaj, iptal edildi.")
+        elif choice not in ("y", "evet", ""):
+            info("İptal edildi.")
+            return
+        r = subprocess.run(["git", "commit", "-F", "-"], input=msg + "\n", text=True)
+        sys.exit(r.returncode)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        info("\nİptal edildi.")
+        sys.exit(130)
